@@ -82,8 +82,24 @@ def _run(argv):
     return result.stdout or ""
 
 
+# The module this app ships. Inside the Flatpak it is the only card middleware
+# that can exist, so discovery need not ask p11-kit at all (see _modules).
+BUNDLED_MODULE = "/app/lib/opensc-pkcs11.so"
+
+
 def _modules():
-    """``(name, path)`` for every PKCS#11 module p11-kit knows, trust aside."""
+    """``(name, path)`` for every PKCS#11 module to enumerate, trust aside.
+
+    Inside the Flatpak the answer is known without asking: the app registers
+    its own bundled OpenSC module (:func:`ensure_module_registered`) and no
+    other middleware can be installed there. Asking ``p11-kit list-modules``
+    instead initialises every registered module -- OpenSC opens the card to do
+    so -- which takes one to several seconds, more while a session is
+    forwarding the card. Unpackaged, p11-kit remains the registry, so whatever
+    the host has configured is found.
+    """
+    if os.path.exists(BUNDLED_MODULE):
+        return (("opensc", BUNDLED_MODULE),)
     name, found = None, []
     for line in _run(["p11-kit", "list-modules"]).splitlines():
         stripped = line.strip()
@@ -205,23 +221,26 @@ def sandbox_paths():
     socket = os.environ.get("PCSCLITE_CSOCK_NAME") or "/run/pcscd/pcscd.comm"
     paths = [
         # The pcscd socket needs WRITE access; it is a two-way conversation.
-        (os.path.dirname(socket) or "/run/pcscd", False),
+        #
+        # Expose the socket FILE, not its directory. Flatpak 1.16 (Ubuntu
+        # 26.04) silently ignores a sub-sandbox exposure of /run/pcscd: in the
+        # app sandbox that directory is only a mount point on the /run tmpfs
+        # with the host's socket bound inside, and the sub-sandbox ends up
+        # with no /run/pcscd at all -- so the network process saw no card and
+        # Entra was never offered a certificate. The file itself binds on
+        # both Flatpak 1.14 and 1.16.
+        (socket, False),
     ]
-    # Wherever p11-kit says the modules actually live, plus its config.
-    module = ""
-    for line in _run(["p11-kit", "list-modules"]).splitlines():
-        stripped = line.strip()
-        if stripped.startswith("path:"):
-            module = stripped.split(":", 1)[1].strip()
-            if module.startswith("/"):
-                paths.append((os.path.dirname(module), True))
-                # Distros ship the registered module as a symlink into a
-                # sibling directory (…/pkcs11/opensc-pkcs11.so ->
-                # ../opensc-pkcs11.so). Binding only the link's directory
-                # leaves it dangling, so bind the target's directory as well.
-                real = os.path.realpath(module)
-                if real != module:
-                    paths.append((os.path.dirname(real), True))
+    # Wherever the card modules actually live, plus p11-kit's config.
+    for _name, module in _modules():
+        paths.append((os.path.dirname(module), True))
+        # Distros ship the registered module as a symlink into a sibling
+        # directory (…/pkcs11/opensc-pkcs11.so -> ../opensc-pkcs11.so).
+        # Binding only the link's directory leaves it dangling, so bind the
+        # target's directory as well.
+        real = os.path.realpath(module)
+        if real != module:
+            paths.append((os.path.dirname(real), True))
     paths += [("/usr/lib/pkcs11", True),
               ("/etc/pkcs11", True),
               (os.path.dirname(os.path.dirname(module_config_path())), True)]
@@ -274,7 +293,7 @@ def module_config_path():
     return module_config_paths()[0]
 
 
-def ensure_module_registered(module_path="/app/lib/opensc-pkcs11.so"):
+def ensure_module_registered(module_path=BUNDLED_MODULE):
     """Register ``module_path`` with p11-kit if it exists and is not registered.
 
     Idempotent, and a no-op when the module is absent (unpackaged runs use the

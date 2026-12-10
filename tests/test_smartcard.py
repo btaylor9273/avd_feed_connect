@@ -69,6 +69,20 @@ def test_no_tools_means_no_modules(monkeypatch):
     assert smartcard.available() is False
 
 
+def test_bundled_module_is_used_without_asking_p11_kit(monkeypatch, tmp_path):
+    """Inside the Flatpak the module is known. p11-kit would open the card
+    just to list it, which takes seconds (more while a session forwards the
+    card) and used to happen on the GTK thread."""
+    module = tmp_path / "opensc-pkcs11.so"
+    module.write_text("")
+    monkeypatch.setattr(smartcard, "BUNDLED_MODULE", str(module))
+    calls = fake_tools(monkeypatch)
+    assert smartcard._modules() == (("opensc", str(module)),)
+    assert smartcard.list_certificates()                       # p11tool still runs
+    assert not [c for c in calls if c[0] == "p11-kit"]
+    assert str(tmp_path) in dict(smartcard.sandbox_paths())
+
+
 # -- certificate enumeration and choice -------------------------------------
 
 def test_lists_every_certificate_on_the_card(monkeypatch):
@@ -212,18 +226,29 @@ module: opensc-pkcs11
 """
 
 
-def test_sandbox_includes_the_pcscd_socket_directory_writable(monkeypatch):
+def test_sandbox_includes_the_pcscd_socket_writable(monkeypatch):
     """The pcscd socket is a two-way conversation, so read-only will not do."""
     monkeypatch.setattr(smartcard, "_run", lambda argv: P11_KIT_PATHS)
     monkeypatch.setenv("PCSCLITE_CSOCK_NAME", "/run/pcscd/pcscd.comm")
     paths = dict(smartcard.sandbox_paths())
-    assert paths["/run/pcscd"] is False      # False == not read-only
+    assert paths["/run/pcscd/pcscd.comm"] is False      # False == not read-only
+
+
+def test_sandbox_exposes_the_socket_file_not_its_directory(monkeypatch):
+    """Flatpak 1.16 (Ubuntu 26.04) ignores a sub-sandbox exposure of the
+    /run/pcscd directory, leaving WebKit's network process with no pcscd at
+    all; the socket file itself binds on every Flatpak version."""
+    monkeypatch.setattr(smartcard, "_run", lambda argv: "")
+    monkeypatch.setenv("PCSCLITE_CSOCK_NAME", "/run/pcscd/pcscd.comm")
+    paths = [path for path, _ in smartcard.sandbox_paths()]
+    assert "/run/pcscd/pcscd.comm" in paths
+    assert "/run/pcscd" not in paths
 
 
 def test_sandbox_honours_a_relocated_socket(monkeypatch):
     monkeypatch.setattr(smartcard, "_run", lambda argv: "")
     monkeypatch.setenv("PCSCLITE_CSOCK_NAME", "/custom/run/pcscd.comm")
-    assert "/custom/run" in dict(smartcard.sandbox_paths())
+    assert "/custom/run/pcscd.comm" in dict(smartcard.sandbox_paths())
 
 
 def test_sandbox_includes_module_directories_read_only(monkeypatch):
@@ -271,7 +296,9 @@ def test_grant_skips_paths_that_do_not_exist(monkeypatch):
 def test_grant_survives_a_failing_context(monkeypatch, tmp_path):
     """A WebKit version without the call must not break sign-in."""
     monkeypatch.setattr(smartcard, "_run", lambda argv: "")
-    monkeypatch.setenv("PCSCLITE_CSOCK_NAME", str(tmp_path / "pcscd.comm"))
+    socket = tmp_path / "pcscd.comm"
+    socket.touch()
+    monkeypatch.setenv("PCSCLITE_CSOCK_NAME", str(socket))
 
     class Context:
         def add_path_to_sandbox(self, path, read_only):
@@ -282,7 +309,9 @@ def test_grant_survives_a_failing_context(monkeypatch, tmp_path):
 
 def test_grant_reports_what_it_added(monkeypatch, tmp_path):
     monkeypatch.setattr(smartcard, "_run", lambda argv: "")
-    monkeypatch.setenv("PCSCLITE_CSOCK_NAME", str(tmp_path / "pcscd.comm"))
+    socket = tmp_path / "pcscd.comm"
+    socket.touch()
+    monkeypatch.setenv("PCSCLITE_CSOCK_NAME", str(socket))
 
     class Context:
         def __init__(self):
@@ -293,8 +322,8 @@ def test_grant_reports_what_it_added(monkeypatch, tmp_path):
 
     context = Context()
     granted = smartcard.grant_sandbox_access(context)
-    assert str(tmp_path) in granted
-    assert (str(tmp_path), False) in context.added
+    assert str(socket) in granted
+    assert (str(socket), False) in context.added
 
 
 def test_p11tool_is_called_with_the_module_provider(monkeypatch):

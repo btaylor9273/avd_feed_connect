@@ -172,6 +172,7 @@
   "Use my smart card in this app": "Usar mi tarjeta inteligente en esta aplicación",
   "Sign in using my browser instead": "Iniciar sesión con mi navegador en su lugar",
   "No smart card reader detected": "No se detectó ningún lector de tarjetas",
+  "Looking for a smart card…": "Buscando una tarjeta inteligente…",
   "Smart card PIN": "PIN de la tarjeta inteligente",
   "Enter the PIN for {card}": "Introduce el PIN de {card}",
   "This is the last attempt before the card locks.": "Es el último intento antes de que la tarjeta se bloquee.",

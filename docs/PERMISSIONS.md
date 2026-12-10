@@ -42,6 +42,16 @@ Certificate-based Entra sign-in needs the card to sign the TLS handshake.
 - The credential used is the **PIV Authentication** certificate (PIV slot 9A),
   chosen because it is the card's TLS client-authentication credential. The
   driver is pinned to `PIV-II` in `/app/etc/opensc.conf`.
+- The TLS handshake runs in WebKit's network process, which Flatpak places in
+  a sub-sandbox of the app's own. Before the first web process starts, the app
+  exposes exactly three paths to it: the `pcscd` socket file (read-write — it
+  is a two-way conversation), the bundled PKCS#11 module directory and
+  `/etc/pkcs11` (both read-only). The socket *file* is exposed rather than its
+  directory because Flatpak 1.16 (Ubuntu 26.04) silently ignores a sub-sandbox
+  exposure of `/run/pcscd`, and the network process then sees no card at all.
+- The bundled pcsc-lite client (2.4.1) matches the daemon Ubuntu 26.04 ships,
+  so the two speak the same IPC protocol; it negotiates down to the 2.0.3
+  daemon on Ubuntu 24.04.
 
 ### The PIN
 

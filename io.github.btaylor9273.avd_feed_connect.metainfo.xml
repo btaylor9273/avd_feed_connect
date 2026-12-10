@@ -60,6 +60,27 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.11.1" date="2026-12-10">
+      <description>
+        <ul>
+          <li>Smart card sign-in works again on Ubuntu 26.04. The Flatpak
+          version shipped there ignores the way the app shared the smart card
+          daemon's socket directory with the sign-in window's network process,
+          so the card was never offered to Microsoft and certificate sign-in
+          failed. The app now shares the socket itself, which every Flatpak
+          version honours.</li>
+          <li>The bundled pcsc-lite client now matches the daemon Ubuntu 26.04
+          ships (2.4.1). This stops the daemon logging a protocol mismatch for
+          every connection; it still talks to the Ubuntu 24.04 daemon.</li>
+          <li>The window no longer freezes while the smart card is read. On
+          this host reading the card takes several seconds, longer while a
+          session is forwarding it, and that used to happen on the interface
+          thread, which made GNOME offer to force-quit the app. The reader is
+          now consulted in the background, and the app no longer asks p11-kit
+          to open every module just to find its own.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.11.0" date="2026-11-13">
       <description>
         <ul>
