@@ -220,22 +220,28 @@ modules:
   # pcsc-lite is the CLIENT library only; pcscd runs on the HOST and is reached
   # through --socket=pcsc, so none of the daemon's dependencies are wanted.
   - name: pcsc-lite
-    # 2.0.3 is the release Ubuntu 24.04 LTS ships as pcscd, and the IPC
-    # protocol minor version must match the HOST daemon's: a newer client
-    # (2.5.x speaks 4:6, this one 4:4) is first refused, logged by the host's
-    # pcscd as "Communication protocol mismatch!" at CRITICAL, and only then
-    # retried in compatibility mode -- for every context FreeRDP opens, so
-    # dozens of times per connection. Upstream no longer hosts this release;
-    # the archive is the untouched upstream tarball as mirrored by Ubuntu.
-    buildsystem: autotools
+    # 2.4.1 is the release Ubuntu 26.04 LTS ships as pcscd. The IPC protocol
+    # minor version should match the HOST daemon's: 2.4.1 speaks 4:5, and is
+    # the first release with backward negotiation on BOTH sides, so it also
+    # talks to Ubuntu 24.04's 2.0.3 daemon (4:4) after one retry. A
+    # mismatched pair still works, but the daemon logs "Communication
+    # protocol mismatch!" at CRITICAL for every context opened -- dozens per
+    # connection -- which is what pinning to the host's own release avoids.
+    # (The earlier 2.0.3 pin matched 24.04 for the same reason.) Upstream
+    # only hosts its newest releases; the archive is the untouched upstream
+    # tarball as mirrored by Ubuntu. The release tarball no longer carries a
+    # generated configure script, so it is built with meson, its primary
+    # build system since 2.x.
+    buildsystem: meson
     config-opts:
-      - --disable-libsystemd
-      - --disable-libudev
-      - --disable-libusb
-      - --disable-usb
-      - --disable-polkit
-      - --disable-serial
-      - --enable-usbdropdir=/app/lib/pcsc/drivers
+      - --libdir=lib
+      - -Dlibsystemd=false
+      - -Dlibudev=false
+      - -Dlibusb=false
+      - -Dusb=false
+      - -Dpolkit=false
+      - -Dserial=false
+      - -Dusbdropdir=/app/lib/pcsc/drivers
     cleanup:
       - /bin
       - /sbin
@@ -245,8 +251,8 @@ modules:
       - /share/man
     sources:
       - type: archive
-        url: https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/pcsc-lite/2.0.3-1build1/pcsc-lite_2.0.3.orig.tar.bz2
-        sha256: f42ee9efa489e9ff5d328baefa26f9c515be65021856e78d99ad1f0ead9ec85d
+        url: https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/pcsc-lite/2.4.1-1/pcsc-lite_2.4.1.orig.tar.xz
+        sha256: afd3ba68c8000d2be048dc292df99a9812df9ad2efaf0a366eea22ac1faa19a7
 
   # OpenSC provides the PKCS#11 module that reads a CAC/PIV card. GnuTLS (via
   # glib-networking, which this runtime builds WITH PKCS#11) loads it through

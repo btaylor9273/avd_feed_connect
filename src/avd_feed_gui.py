@@ -94,7 +94,7 @@ from avd_feed_connect.auth import smartcard  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
 APP_NAME = "AVD Feed + Connect Linux"
-APP_VERSION = "0.11.0"
+APP_VERSION = "0.11.1"
 
 
 
@@ -166,6 +166,12 @@ class AvdApp(Gtk.Application):
         self._cac_pins = {}
         # Holds a WebKit auth request alive while a PIN dialog is open.
         self._pending_auth = None
+        # The card chosen for the current certificate challenge, so the PIN
+        # prompt that follows needs no second look at the reader.
+        self._cac_card = None
+        # True while the settings checkboxes are being synced to a probe
+        # result, so their toggled handlers do not record an explicit choice.
+        self._syncing_cac = False
         self.win = None
         self.stack = None
         self.grid = None
@@ -609,18 +615,24 @@ class AvdApp(Gtk.Application):
         signh.add_css_class("menu-head")
         signh.set_margin_start(4); signh.set_margin_top(2)
         pbox.append(signh)
-        card_ok = smartcard.available()
+        # Whether a card is present is learned in the background: reading the
+        # reader takes seconds (more while a session is forwarding the card),
+        # and doing it here, on the GTK thread, is what made GNOME report the
+        # app as frozen at startup. Until the probe answers, both card options
+        # are insensitive with a "looking" tooltip (see _apply_card_presence).
+        probing = tr("Looking for a smart card…")
         cac_cb = create(Gtk.CheckButton, label=tr("Use my smart card in this app"))
-        cac_cb.set_active(self._cac_enabled())
-        cac_cb.set_sensitive(card_ok)
-        if not card_ok:
-            bind(cac_cb, 'tooltip_text', tr("No smart card reader detected"))
+        cac_cb.set_active(self._cac_enabled(card_present=False))
+        cac_cb.set_sensitive(False)
+        bind(cac_cb, 'tooltip_text', probing)
         browser_cb = create(Gtk.CheckButton, label=tr("Sign in using my browser instead"))
         browser_cb.set_active(bool(self._settings.get("_browser_signin")))
 
         # They are alternatives: the browser cannot hand the code back without
         # a paste, so it is only worth using when the in-app card path fails.
         def _on_cac(btn):
+            if self._syncing_cac:
+                return          # a probe result being applied, not a choice
             # Stored explicitly as on/off: absent means "automatic", which
             # follows whether a card is present.
             self._set_setting("_cac", "on" if btn.get_active() else "off")
@@ -636,14 +648,15 @@ class AvdApp(Gtk.Application):
         browser_cb.connect("toggled", _on_browser)
         sc_cb = create(Gtk.CheckButton, label=tr("Use my smart card in the session"))
         sc_cb.set_active(self._settings.get("_smartcard") != "off")
-        sc_cb.set_sensitive(card_ok)
-        if not card_ok:
-            bind(sc_cb, 'tooltip_text', tr("No smart card reader detected"))
+        sc_cb.set_sensitive(False)
+        bind(sc_cb, 'tooltip_text', probing)
         # on/off stored explicitly; absent means automatic, which follows the
         # feed's own redirectsmartcards request.
         sc_cb.connect("toggled", lambda btn: self._set_setting(
             "_smartcard", "on" if btn.get_active() else "off"))
         pbox.append(cac_cb); pbox.append(browser_cb); pbox.append(sc_cb)
+        self._card_toggles = (cac_cb, sc_cb)
+        self._refresh_card_presence()
         signin_note = create(Gtk.Label, xalign=0, wrap=True, label=tr(
             "With a smart card, the app asks for your PIN when the card is "
             "used and keeps it only until you quit \u2014 it is never saved. "
@@ -2364,7 +2377,11 @@ class AvdApp(Gtk.Application):
         resolver go through here so the two cannot drift apart.
         """
         self._apply_ua(wv)
-        if self._cac_enabled():
+        # Attach the handler unless the card is explicitly turned off. Whether
+        # a card is actually present is decided inside the handler, off the
+        # GTK thread: probing the reader here took seconds and froze the
+        # window (GNOME then offers to force-quit the app).
+        if self._settings.get("_cac") != "off":
             wv.connect("authenticate", self._on_authenticate, session)
 
     def _smartcard_wanted(self, path):
@@ -2385,41 +2402,90 @@ class AvdApp(Gtk.Application):
             return setting == "on"
         return smartcard.available() and rdp_redirects_smartcards(path)
 
-    def _cac_enabled(self):
+    def _cac_enabled(self, card_present=None):
         """Whether to answer a certificate challenge with the user's card.
 
         Defaults to ON whenever a card is readable, because an organization
         that issues smart cards generally requires them, and a first run on a
         fresh profile would otherwise present a sign-in page that cannot
         complete. Explicitly turning it off in Settings is remembered; with no
-        card the handler is never attached, so nothing changes for anyone else.
+        card nothing changes for anyone else.
+
+        ``card_present`` supplies the answer of a probe already made (off the
+        GTK thread); without it the reader is probed here, which can take
+        seconds, so only call that way from a worker thread or a test.
         """
         setting = self._settings.get("_cac")
         if setting in ("on", "off"):
             return setting == "on"
-        return smartcard.available()
+        return smartcard.available() if card_present is None else card_present
+
+    def _refresh_card_presence(self):
+        """Look for a card off the GTK thread, then sync the settings toggles."""
+        def probe():
+            present = smartcard.available(refresh=True)
+            GLib.idle_add(self._apply_card_presence, present)
+        threading.Thread(target=probe, daemon=True).start()
+
+    def _apply_card_presence(self, present):
+        """Main-thread half of :meth:`_refresh_card_presence`."""
+        toggles = getattr(self, "_card_toggles", None)
+        if not toggles:
+            return False
+        cac_cb, sc_cb = toggles
+        self._syncing_cac = True
+        try:
+            cac_cb.set_active(self._cac_enabled(card_present=present))
+            for toggle in toggles:
+                toggle.set_sensitive(present)
+                bind(toggle, 'tooltip_text',
+                     None if present else tr("No smart card reader detected"))
+        finally:
+            self._syncing_cac = False
+        return False
 
     def _on_authenticate(self, wv, request, session):
         """Answer Entra's certificate-based-auth challenge with the user's CAC.
 
-        Returning False lets WebKit continue with no certificate, which makes
-        Entra fall back to password/MFA — the right behaviour when there is no
-        card, so a missing CAC never blocks sign-in.
+        Continuing with no credential lets WebKit proceed without a
+        certificate, which makes Entra fall back to password/MFA — the right
+        behaviour when there is no card, so a missing CAC never blocks sign-in.
+
+        The card is read on a worker thread: it takes seconds (more while a
+        session is forwarding the reader), and WebKit lets the request be
+        answered later, so the GTK thread never waits on the reader.
         """
         scheme = request.get_scheme()
         if scheme == WebKit.AuthenticationScheme.CLIENT_CERTIFICATE_REQUESTED:
-            card = smartcard.preferred()
-            if card is None:
-                self._set_status(
-                    tr("No smart card detected — signing in without one."), session)
+            # Keep the request alive across the probe; Python would otherwise
+            # drop the last reference and WebKit would wait forever.
+            self._pending_auth = request
+            pins = dict(self._cac_pins)
+
+            def finish(card, certificate):
+                if self._pending_auth is request:
+                    self._pending_auth = None
+                self._cac_card = card
+                if card is None:
+                    self._set_status(
+                        tr("No smart card detected — signing in without one."), session)
+                    request.authenticate(None)
+                elif certificate is None:
+                    self._set_status(
+                        tr("Could not read the certificate on your smart card."), session)
+                    request.authenticate(None)
+                else:
+                    request.authenticate(WebKit.Credential.new_for_certificate(
+                        certificate, WebKit.CredentialPersistence.FOR_SESSION))
                 return False
-            certificate = smartcard.load_certificate(card, self._cac_pins.get(card.token))
-            if certificate is None:
-                self._set_status(
-                    tr("Could not read the certificate on your smart card."), session)
-                return False
-            request.authenticate(WebKit.Credential.new_for_certificate(
-                certificate, WebKit.CredentialPersistence.FOR_SESSION))
+
+            def probe():
+                card = smartcard.preferred()
+                certificate = (smartcard.load_certificate(card, pins.get(card.token))
+                               if card is not None else None)
+                GLib.idle_add(finish, card, certificate)
+
+            threading.Thread(target=probe, daemon=True).start()
             return True
         if scheme == WebKit.AuthenticationScheme.CLIENT_CERTIFICATE_PIN_REQUESTED:
             return self._ask_cac_pin(request, session)
@@ -2432,7 +2498,9 @@ class AvdApp(Gtk.Application):
         settings.json, never in the keyring, never logged, and never written to
         the PTY that the session log records.
         """
-        card = smartcard.preferred()
+        # The card was chosen when the certificate was requested, moments ago;
+        # asking the reader again here would block the GTK thread.
+        card = self._cac_card or smartcard.preferred()
         token = card.token if card else ""
         flags = request.get_certificate_pin_flags()
         # A retry means the PIN we had was wrong. Drop it and ask again rather

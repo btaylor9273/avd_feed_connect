@@ -134,6 +134,14 @@ of the process — never written to settings, the keyring, or any log — and is
 cleared on sign-out. A wrong PIN is never retried automatically, because a CAC
 locks after a few failures.
 
+The handshake itself runs in WebKit's network process, which Flatpak isolates
+in a sub-sandbox of the app's. Before the first web process starts, the app
+shares three things into it: the `pcscd` socket file, the bundled PKCS#11
+module and `/etc/pkcs11`. Flatpak 1.16 — what Ubuntu 26.04 ships — silently
+ignores sharing the socket's *directory*, which is what earlier builds did, so
+the card was never seen and certificate sign-in failed after an upgrade to
+26.04. Sharing the socket file works on both Flatpak 1.14 and 1.16.
+
 If that does not work on your card, **Settings → Sign-in → Sign in using my
 browser instead** hands sign-in to your normal browser, which has its own
 PKCS#11 setup. The only redirect URI registered for this public client is a
@@ -238,14 +246,19 @@ flatpak install --user flathub org.gnome.Platform//51 org.gnome.Sdk//51 org.flat
 
 git clone https://github.com/btaylor9273/avd_feed_connect.git
 cd avd_feed_connect
-flatpak run org.flatpak.Builder --user --install --force-clean --ccache build-dir \
-    io.github.btaylor9273.avd_feed_connect.yml
+flatpak run org.flatpak.Builder --user --install --force-clean --ccache \
+    --disable-rofiles-fuse build-dir io.github.btaylor9273.avd_feed_connect.yml
 
 flatpak run io.github.btaylor9273.avd_feed_connect
 ```
 
 The first build takes a while (FreeRDP dominates it). Later builds reuse the
 cache — `--force-clean` only clears the staging directory, not the sources.
+
+`--disable-rofiles-fuse` is needed on Ubuntu 26.04: its `fusermount` refuses
+flatpak-builder's rofiles-fuse overlay ("file descriptor 4 is not a socket,
+can't send fuse fd") and the build stops at the first module. The flag only
+changes how the builder stages files; it does not affect what is built.
 
 The manifest builds **the checked-out tree**, so your own changes are picked up
 with no extra steps. To build with no network at all, see
@@ -289,6 +302,12 @@ then log out and back in.
   systemctl status pcscd     # must be running
   pcsc_scan -c               # should list your reader with the card inserted
   ```
+
+  The bundled client library is pcsc-lite 2.4.1, the release Ubuntu 26.04
+  ships as `pcscd`, so the two speak the same IPC protocol (4:5). It also
+  negotiates down to the 2.0.3 daemon on Ubuntu 24.04; that pairing works,
+  but the daemon logs a "Communication protocol mismatch!" line for every
+  context the app opens.
 * An X11 session or XWayland. The bundled FreeRDP SDL client is unstable on
   native Wayland, so connections are forced onto X11.
 

@@ -49,7 +49,7 @@ flatpak install --user --sideload-repo=/media/transfer/.ostree/repo \
 mkdir avd-feed-connect && tar xzf avd-feed-connect-sources.tar.gz -C avd-feed-connect
 cd avd-feed-connect
 flatpak run org.flatpak.Builder --user --install --force-clean --disable-download \
-    build-dir io.github.btaylor9273.avd_feed_connect.yml
+    --disable-rofiles-fuse build-dir io.github.btaylor9273.avd_feed_connect.yml
 
 flatpak run io.github.btaylor9273.avd_feed_connect
 ```
@@ -57,6 +57,11 @@ flatpak run io.github.btaylor9273.avd_feed_connect
 `--disable-download` is the thing worth noting for a reviewer: it makes the
 build fail rather than silently fetch, so a successful offline build is
 evidence that nothing came from the network.
+
+`--disable-rofiles-fuse` is a host workaround, not a security setting: Ubuntu
+26.04's `fusermount` refuses the builder's rofiles-fuse overlay, so without it
+the build stops at the first module. It changes how files are staged between
+modules, not what is built.
 
 ## Verifying the sources independently
 
@@ -80,7 +85,7 @@ To hand peers a single file instead of having each of them build:
 
 ```bash
 flatpak run org.flatpak.Builder --repo=repo --force-clean --disable-download \
-    build-dir io.github.btaylor9273.avd_feed_connect.yml
+    --disable-rofiles-fuse build-dir io.github.btaylor9273.avd_feed_connect.yml
 flatpak build-bundle repo avd-feed-connect.flatpak \
     io.github.btaylor9273.avd_feed_connect
 ```

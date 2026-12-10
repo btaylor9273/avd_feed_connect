@@ -32,6 +32,8 @@ def drain():
 @pytest.fixture
 def app(tmp_path, monkeypatch):
     monkeypatch.setenv('AVD_DEMO', '1')
+    # Never touch a real reader from the UI tests (and never wait on one).
+    monkeypatch.setenv('AVD_NO_SMARTCARD', '1')
     monkeypatch.setattr(gui.config, 'CACHE', str(tmp_path / 'token-cache.json'))
     monkeypatch.setattr(gui.storage, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
     # Keep general UI assertions independent of the host's language.
@@ -41,6 +43,10 @@ def app(tmp_path, monkeypatch):
     monkeypatch.setattr(gui.TokenStore, '_keyring_clear', lambda *a: None)
     import uuid
     monkeypatch.setattr(gui, "APP_ID", "io.github.avdfeed.test" + uuid.uuid4().hex)
+    # WebKit 2.52+ aborts the whole process if sandbox paths change after a
+    # web process exists, and every test builds a fresh AvdApp on the shared
+    # default WebContext. The grant itself is covered by test_smartcard.
+    monkeypatch.setattr(gui.smartcard, 'grant_sandbox_access', lambda context: [])
     value = gui.AvdApp()
     value.register(None)
     value._build_ui()
@@ -113,6 +119,9 @@ def test_cancel_add_keeps_previous_selection(app, monkeypatch):
     a = add_saved(app, 'a', 'a@example.com')
     app._select_account(a.id)
     monkeypatch.setattr(app, '_interactive_signin', lambda owner: None)
+    # Skip the cloud chooser dialog: it needs a click, so it never reaches
+    # _begin_add_account on its own in a test.
+    monkeypatch.setattr(app, '_choose_cloud', lambda proceed: proceed('commercial'))
     app._add_account()
     pending = app._adding
     assert pending is not a
@@ -126,6 +135,7 @@ def test_duplicate_add_reuses_profile(app, monkeypatch):
     a = add_saved(app, 'a', 'a@example.com')
     app._select_account(a.id)
     monkeypatch.setattr(app, '_interactive_signin', lambda owner: None)
+    monkeypatch.setattr(app, '_choose_cloud', lambda proceed: proceed('commercial'))
     app._add_account()
     app._finish_signin(app._adding, response('a', 'a@example.com'))
     assert app.current is a
@@ -160,7 +170,7 @@ def test_tray_connects_unselected_saved_account_without_switching(app, monkeypat
     a, b = add_saved(app, 'a', 'a@example.com'), add_saved(app, 'b', 'b@example.com')
     app._select_account(a.id)
     activated = []
-    monkeypatch.setattr(app, '_on_tile_activated', lambda grid, child, windowed=False: activated.append(child._account.id))
+    monkeypatch.setattr(app, '_on_tile_activated', lambda grid, child, fullscreen=False: activated.append(child._account.id))
     app._on_tray_action(('connect', b.id, 'same'))
     assert activated == [b.id]
     assert app.current is a
@@ -562,14 +572,14 @@ def test_unified_launch_and_pending_callback_use_resource_owner(app, monkeypatch
     launched = []
     monkeypatch.setattr(gui.threading, 'Thread', lambda target, args, daemon:
                         SimpleNamespace(start=lambda: target(*args)))
-    monkeypatch.setattr(app, '_launch', lambda child, resource, windowed, owner, attempt=None:
-                        launched.append((child._account.id, owner.id, resource['id'], windowed)))
-    app._on_tile_activated(app.grid, app._child_for('same', b), windowed=True)
+    monkeypatch.setattr(app, '_launch', lambda child, resource, fullscreen, owner, attempt=None:
+                        launched.append((child._account.id, owner.id, resource['id'], fullscreen)))
+    app._on_tile_activated(app.grid, app._child_for('same', b), fullscreen=True)
     assert launched == [(b.id, b.id, 'same', True)]
     assert app.current is a
     resumed = []
-    monkeypatch.setattr(app, '_on_tile_activated', lambda grid, child, windowed:
-                        resumed.append((child._account.id, windowed)))
+    monkeypatch.setattr(app, '_on_tile_activated', lambda grid, child, fullscreen:
+                        resumed.append((child._account.id, fullscreen)))
     b.pending_launch = ('same', True)
     app._populate(b.resources, b)
     assert resumed == [(b.id, True)]
@@ -653,7 +663,7 @@ def test_icon_download_reaches_owner_tile_created_while_download_is_pending(app,
     png = Gdk.MemoryTexture.new(1, 1, Gdk.MemoryFormat.R8G8B8A8,
                                GLib.Bytes.new(bytes([255, 0, 0, 255])), 4).save_to_png_bytes().get_data()
 
-    def download(url, token):
+    def download(url, token, cloud=None):
         assert token == b.token
         started.set()
         assert finish.wait(3)
@@ -689,7 +699,7 @@ def test_unchanged_feed_retries_missing_icon_after_transient_failure(app, monkey
                                GLib.Bytes.new(bytes([255, 0, 0, 255])), 4).save_to_png_bytes().get_data()
     calls = []
 
-    def download(url, token):
+    def download(url, token, cloud=None):
         calls.append((url, token))
         if len(calls) == 1:
             raise OSError('Temporary fictional network failure')
@@ -741,9 +751,6 @@ def test_language_selection_applies_live_and_preserves_sessions(app):
         while child:
             yield from descendants(child)
             child = child.get_next_sibling()
-    widgets = list(descendants(app.win))
-    dropdown = next(w for w in widgets if isinstance(w, Gtk.DropDown)
-                    and w.get_model().get_string(0) == 'System default')
     owner = add_saved(app, 'fictional', 'alex@example.test')
     app._select_account(owner.id)
     owner.resources = [{'id': 'desk', 'title': 'Save', 'tenant': 'Northstar', 'type': 'Desktop'}]
@@ -761,7 +768,13 @@ def test_language_selection_applies_live_and_preserves_sessions(app):
     app._open_settings(None)
     dialog = next(w for w in Gtk.Window.get_toplevels()
                   if w.get_title() == 'Default connection settings')
-    connection_dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown))
+    # The language picker lives in the Default settings dialog, ahead of the
+    # connection settings; pick it by its first entry, and take the first
+    # OTHER dropdown (Display scale) as the connection setting to leave unsaved.
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and w.get_model().get_string(0) == 'System default')
+    connection_dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                               and w is not dropdown)
     connection_dropdown.set_selected(3)
     unsaved_flags = next(w for w in descendants(dialog) if isinstance(w, Gtk.Entry)
                          and w.get_placeholder_text().startswith("advanced:"))
