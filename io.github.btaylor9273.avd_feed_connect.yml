@@ -212,6 +212,14 @@ modules:
       - type: patch
         paths:
           - patches/freerdp-0001-client-sdl-strip-terminating-null-from-local-text.patch
+      # When the desktop keeps a key's release (GNOME opens its overview on Super),
+      # Windows still sees the modifier held, so the next L arrives as Win+L. That
+      # locks the session, and an Entra SSO host disconnects on lock. The client now
+      # releases what it sent down when its window loses focus, and before each key
+      # drops any modifier the X server no longer reports as held. Not upstream yet.
+      - type: patch
+        paths:
+          - patches/freerdp-0002-client-sdl-release-modifiers-held-only-on-server.patch
 
   # ---- smart card (CAC/PIV) support -------------------------------------
   # Placed LAST, right before the app: flatpak-builder caches modules as a

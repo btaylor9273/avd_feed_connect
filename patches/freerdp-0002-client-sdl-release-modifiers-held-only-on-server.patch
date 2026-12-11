@@ -1,0 +1,254 @@
+From 00e00fee96bd1331b9c50955247720adbb1124bb Mon Sep 17 00:00:00 2001
+From: btaylor9273 <btaylor9273@gmail.com>
+Date: Fri, 11 Dec 2026 16:05:55 -0500
+Subject: [PATCH] client/sdl: release modifiers the server still holds after
+ focus moves away
+
+When the desktop takes a key's release (GNOME opens its overview on a
+Super press and keeps the release), the server never sees the key go up
+and keeps Windows' modifier held. The next letter then arrives as a
+shortcut: L becomes Win+L, which locks the session, and an Entra SSO
+session host disconnects on lock.
+
+Track the keys sent down. When the desktop window loses focus, release
+them. Before sending a non-modifier key, release any modifier the X
+server reports as no longer held.
+---
+ client/SDL/SDL3/sdl_context.cpp |  6 +++
+ client/SDL/SDL3/sdl_input.cpp   | 68 ++++++++++++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_input.hpp   |  8 ++++
+ client/SDL/SDL3/sdl_x11.cpp     | 52 +++++++++++++++++++++++++
+ client/SDL/SDL3/sdl_x11.hpp     |  4 ++
+ 5 files changed, 136 insertions(+), 2 deletions(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index c3fe1fb..9027162 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -1250,6 +1250,12 @@ bool SdlContext::handleEvent(const SDL_WindowEvent& ev)
+ 			freerdp_abort_connect_context(context());
+ 		}
+ 		break;
++		case SDL_EVENT_WINDOW_FOCUS_LOST:
++			/* Key releases now go to whatever took focus: release what we sent down.
++			 * Not fatal, the session may already be closing. */
++			if (isConnected())
++				std::ignore = getInputChannelContext().keyboard_release_all();
++			break;
+ 		default:
+ 			break;
+ 	}
+diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
+index 4940527..1258ad0 100644
+--- a/client/SDL/SDL3/sdl_input.cpp
++++ b/client/SDL/SDL3/sdl_input.cpp
+@@ -23,6 +23,7 @@
+ #include "sdl_utils.hpp"
+ #include "sdl_prefs.hpp"
+ #include "sdl_touch.hpp"
++#include "sdl_x11.hpp"
+ 
+ #include <SDL3/SDL_oldnames.h>
+ 
+@@ -548,6 +549,24 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
+ 	return freerdp_extract_key_value(token.c_str(), &key, &value);
+ }
+ 
++[[nodiscard]] static bool is_modifier(SDL_Scancode scancode)
++{
++	switch (scancode)
++	{
++		case SDL_SCANCODE_LCTRL:
++		case SDL_SCANCODE_RCTRL:
++		case SDL_SCANCODE_LSHIFT:
++		case SDL_SCANCODE_RSHIFT:
++		case SDL_SCANCODE_LALT:
++		case SDL_SCANCODE_RALT:
++		case SDL_SCANCODE_LGUI:
++		case SDL_SCANCODE_RGUI:
++			return true;
++		default:
++			return false;
++	}
++}
++
+ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ {
+ 	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
+@@ -630,8 +649,53 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+ 		           ev.scancode, scancode, sc, ex ? " extended" : "");
+ 	}
+ #endif
+-	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input,
+-	                                            ev.type == SDL_EVENT_KEY_DOWN, ev.repeat, scancode);
++	const bool down = (ev.type == SDL_EVENT_KEY_DOWN);
++	if (down)
++	{
++		if (!is_modifier(ev.scancode) && !release_stale_modifiers(ev.windowID))
++			return false;
++		_keysDown[ev.scancode] = scancode;
++	}
++	else
++		_keysDown.erase(ev.scancode);
++
++	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input, down, ev.repeat, scancode);
++}
++
++bool sdlInput::release_stale_modifiers(Uint32 windowID)
++{
++	auto window = SDL_GetWindowFromID(windowID);
++	for (auto it = _keysDown.begin(); it != _keysDown.end();)
++	{
++		const auto [sdlcode, rdpcode] = *it;
++		if (!is_modifier(sdlcode) || (sdl_x11_modifier_is_down(window, sdlcode) != 0))
++		{
++			++it;
++			continue;
++		}
++		WLog_Print(_sdl->getWLog(), WLOG_INFO,
++		           "%s is held on the server but not locally, releasing it",
++		           sdl_scancode_name(sdlcode));
++		it = _keysDown.erase(it);
++		if (!freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, rdpcode))
++			return false;
++	}
++	return true;
++}
++
++bool sdlInput::keyboard_release_all()
++{
++	auto keys = std::move(_keysDown);
++	_keysDown.clear();
++	bool rc = true;
++	for (const auto& [sdlcode, rdpcode] : keys)
++	{
++		WLog_Print(_sdl->getWLog(), WLOG_DEBUG, "focus lost, releasing %s",
++		           sdl_scancode_name(sdlcode));
++		if (!freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, rdpcode))
++			rc = false;
++	}
++	return rc;
+ }
+ 
+ bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
+diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
+index d1fdadb..caee70c 100644
+--- a/client/SDL/SDL3/sdl_input.hpp
++++ b/client/SDL/SDL3/sdl_input.hpp
+@@ -50,6 +50,8 @@ class sdlInput
+ 	[[nodiscard]] bool handleEvent(const SDL_KeyboardEvent& ev);
+ 
+ 	[[nodiscard]] bool keyboard_grab(Uint32 windowID, bool enable);
++	/* Release every key this client sent down; for when the window loses focus. */
++	bool keyboard_release_all();
+ 	[[nodiscard]] bool mouse_focus(Uint32 windowID);
+ 	[[nodiscard]] bool mouse_grab(Uint32 windowID, bool enable);
+ 
+@@ -68,6 +70,7 @@ class sdlInput
+ 	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
+ 
+ 	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
++	[[nodiscard]] bool release_stale_modifiers(Uint32 windowID);
+ 
+ 	SdlContext* _sdl = nullptr;
+ 	Uint32 _lastWindowID = 0;
+@@ -81,4 +84,9 @@ class sdlInput
+ 	uint32_t _hotkeyDisconnect = 0;
+ 	uint32_t _hotkeyMinimize = 0;
+ 	FREERDP_REMAP_TABLE* _remapTable = nullptr;
++
++	/* Keys sent down to the server and not yet released: SDL scancode -> RDP scancode.
++	 * A modifier whose release went to another client (e.g. the desktop took Super for
++	 * its overview) would otherwise stay held remotely, so Super then L locks Windows. */
++	std::map<SDL_Scancode, UINT32> _keysDown;
+ };
+diff --git a/client/SDL/SDL3/sdl_x11.cpp b/client/SDL/SDL3/sdl_x11.cpp
+index c3e6f76..e0443e0 100644
+--- a/client/SDL/SDL3/sdl_x11.cpp
++++ b/client/SDL/SDL3/sdl_x11.cpp
+@@ -29,6 +29,7 @@
+ 
+ #include <X11/Xatom.h>
+ #include <X11/Xlib.h>
++#include <X11/keysym.h>
+ 
+ bool sdl_x11_has_compositor()
+ {
+@@ -194,6 +195,51 @@ bool sdl_x11_restack_windows(const std::vector<SDL_Window*>& topToBottom)
+ 	return true;
+ }
+ 
++int sdl_x11_modifier_is_down(SDL_Window* window, SDL_Scancode scancode)
++{
++	const auto [dpy, xwin] = sdl_x11_handles(window);
++	if (!dpy)
++		return -1;
++
++	KeySym sym = NoSymbol;
++	switch (scancode)
++	{
++		case SDL_SCANCODE_LCTRL:
++			sym = XK_Control_L;
++			break;
++		case SDL_SCANCODE_RCTRL:
++			sym = XK_Control_R;
++			break;
++		case SDL_SCANCODE_LSHIFT:
++			sym = XK_Shift_L;
++			break;
++		case SDL_SCANCODE_RSHIFT:
++			sym = XK_Shift_R;
++			break;
++		case SDL_SCANCODE_LALT:
++			sym = XK_Alt_L;
++			break;
++		case SDL_SCANCODE_RALT:
++			sym = XK_Alt_R;
++			break;
++		case SDL_SCANCODE_LGUI:
++			sym = XK_Super_L;
++			break;
++		case SDL_SCANCODE_RGUI:
++			sym = XK_Super_R;
++			break;
++		default:
++			return -1;
++	}
++	const KeyCode code = XKeysymToKeycode(dpy, sym);
++	if (code == 0)
++		return -1;
++
++	char keys[32] = {};
++	XQueryKeymap(dpy, keys);
++	return ((keys[code / 8] >> (code % 8)) & 1) ? 1 : 0;
++}
++
+ #else /* !WITH_SDL_X11_NATIVE */
+ 
+ bool sdl_x11_has_compositor()
+@@ -229,4 +275,10 @@ bool sdl_x11_send_left_button_release(WINPR_ATTR_UNUSED SDL_Window* window)
+ 	return false;
+ }
+ 
++int sdl_x11_modifier_is_down(WINPR_ATTR_UNUSED SDL_Window* window,
++                             WINPR_ATTR_UNUSED SDL_Scancode scancode)
++{
++	return -1;
++}
++
+ #endif
+diff --git a/client/SDL/SDL3/sdl_x11.hpp b/client/SDL/SDL3/sdl_x11.hpp
+index 1a9defe..b937704 100644
+--- a/client/SDL/SDL3/sdl_x11.hpp
++++ b/client/SDL/SDL3/sdl_x11.hpp
+@@ -41,3 +41,7 @@ bool sdl_x11_set_bit_gravity(SDL_Window* window, int gravity);
+ 
+ /* Send synthetic ButtonRelease if WM grab consumed physical release. */
+ bool sdl_x11_send_left_button_release(SDL_Window* window);
++
++/* Whether the X server reports a modifier key (Ctrl, Shift, Alt, Super) as held.
++ * 1 = held, 0 = released, -1 = unknown (not X11, not a modifier, or no keycode). */
++[[nodiscard]] int sdl_x11_modifier_is_down(SDL_Window* window, SDL_Scancode scancode);
+-- 
+2.53.0
+
