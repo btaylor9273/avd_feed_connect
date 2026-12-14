@@ -1,25 +1,31 @@
-From 00e00fee96bd1331b9c50955247720adbb1124bb Mon Sep 17 00:00:00 2001
+From c4e80e891579ba5a9bb26360aab6dc593b7bd634 Mon Sep 17 00:00:00 2001
 From: btaylor9273 <btaylor9273@gmail.com>
-Date: Fri, 11 Dec 2026 16:05:55 -0500
+Date: Mon, 14 Dec 2026 10:45:27 -0500
 Subject: [PATCH] client/sdl: release modifiers the server still holds after
- focus moves away
+ the desktop takes a key
 
-When the desktop takes a key's release (GNOME opens its overview on a
-Super press and keeps the release), the server never sees the key go up
-and keeps Windows' modifier held. The next letter then arrives as a
-shortcut: L becomes Win+L, which locks the session, and an Entra SSO
-session host disconnects on lock.
+When the desktop takes a key's release (GNOME forwards a bare Super
+press to the client but swallows the release, which it uses to toggle
+its overview), the server never sees the key go up and keeps Windows'
+modifier held. The next letter then arrives as a shortcut: L becomes
+Win+L, which locks the session, and an Entra SSO session host
+disconnects on lock.
 
-Track the keys sent down. When the desktop window loses focus, release
-them. Before sending a non-modifier key, release any modifier the X
-server reports as no longer held.
+Track the keys sent down. When the window loses focus, release them.
+Before sending a non-modifier key, release any tracked modifier that
+the key event's own modifier state no longer includes.
+
+That state comes from the display server's modifier state, which the
+compositor keeps right even for a release it swallowed: on the next key
+it sends, mutter first sends a wl_keyboard.modifiers update and XWayland
+applies it as the depressed modifiers. The per-key state, as reported
+by XQueryKeymap, never learns of such a release, so a check based on it
+leaves the modifier held.
 ---
- client/SDL/SDL3/sdl_context.cpp |  6 +++
- client/SDL/SDL3/sdl_input.cpp   | 68 ++++++++++++++++++++++++++++++++-
- client/SDL/SDL3/sdl_input.hpp   |  8 ++++
- client/SDL/SDL3/sdl_x11.cpp     | 52 +++++++++++++++++++++++++
- client/SDL/SDL3/sdl_x11.hpp     |  4 ++
- 5 files changed, 136 insertions(+), 2 deletions(-)
+ client/SDL/SDL3/sdl_context.cpp |   6 ++
+ client/SDL/SDL3/sdl_input.cpp   | 135 +++++++++++++++++++++++++++++++-
+ client/SDL/SDL3/sdl_input.hpp   |  12 +++
+ 3 files changed, 151 insertions(+), 2 deletions(-)
 
 diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
 index c3fe1fb..9027162 100644
@@ -39,18 +45,29 @@ index c3fe1fb..9027162 100644
  			break;
  	}
 diff --git a/client/SDL/SDL3/sdl_input.cpp b/client/SDL/SDL3/sdl_input.cpp
-index 4940527..1258ad0 100644
+index 4940527..5fa42b8 100644
 --- a/client/SDL/SDL3/sdl_input.cpp
 +++ b/client/SDL/SDL3/sdl_input.cpp
-@@ -23,6 +23,7 @@
- #include "sdl_utils.hpp"
+@@ -24,6 +24,8 @@
  #include "sdl_prefs.hpp"
  #include "sdl_touch.hpp"
-+#include "sdl_x11.hpp"
  
++#include <string>
++
  #include <SDL3/SDL_oldnames.h>
  
-@@ -548,6 +549,24 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
+ #include <map>
+@@ -310,6 +312,9 @@ bool sdlInput::keyboard_focus_in()
+ 	auto input = _sdl->context()->input;
+ 	WINPR_ASSERT(input);
+ 
++	/* Modifiers may have changed while another window had the keyboard. */
++	_syncModifiers = true;
++
+ 	auto syncFlags = sdl_get_kbd_flags();
+ 	if (!freerdp_input_send_focus_in_event(input, WINPR_ASSERTING_INT_CAST(uint16_t, syncFlags)))
+ 		return false;
+@@ -548,6 +553,24 @@ bool sdlInput::extract(const std::string& token, uint32_t& key, uint32_t& value)
  	return freerdp_extract_key_value(token.c_str(), &key, &value);
  }
  
@@ -75,7 +92,7 @@ index 4940527..1258ad0 100644
  bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
  {
  	UINT32 rdp_scancode = scancode_to_rdp(ev.scancode);
-@@ -630,8 +649,53 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
+@@ -630,8 +653,116 @@ bool sdlInput::handleEvent(const SDL_KeyboardEvent& ev)
  		           ev.scancode, scancode, sc, ex ? " extended" : "");
  	}
  #endif
@@ -84,8 +101,14 @@ index 4940527..1258ad0 100644
 +	const bool down = (ev.type == SDL_EVENT_KEY_DOWN);
 +	if (down)
 +	{
-+		if (!is_modifier(ev.scancode) && !release_stale_modifiers(ev.windowID))
-+			return false;
++		if (!is_modifier(ev.scancode))
++		{
++			if (_syncModifiers && !release_absent_modifiers(ev.mod))
++				return false;
++			_syncModifiers = false;
++			if (!release_stale_modifiers(ev.mod))
++				return false;
++		}
 +		_keysDown[ev.scancode] = scancode;
 +	}
 +	else
@@ -94,13 +117,40 @@ index 4940527..1258ad0 100644
 +	return freerdp_input_send_keyboard_event_ex(_sdl->context()->input, down, ev.repeat, scancode);
 +}
 +
-+bool sdlInput::release_stale_modifiers(Uint32 windowID)
++/* The SDL_Keymod bits a modifier key contributes to a key event's mod field. */
++[[nodiscard]] static SDL_Keymod modifier_mask(SDL_Scancode scancode)
 +{
-+	auto window = SDL_GetWindowFromID(windowID);
++	switch (scancode)
++	{
++		case SDL_SCANCODE_LCTRL:
++		case SDL_SCANCODE_RCTRL:
++			return SDL_KMOD_CTRL;
++		case SDL_SCANCODE_LSHIFT:
++		case SDL_SCANCODE_RSHIFT:
++			return SDL_KMOD_SHIFT;
++		case SDL_SCANCODE_LALT:
++		case SDL_SCANCODE_RALT:
++			return SDL_KMOD_ALT;
++		case SDL_SCANCODE_LGUI:
++		case SDL_SCANCODE_RGUI:
++			return SDL_KMOD_GUI;
++		default:
++			return SDL_KMOD_NONE;
++	}
++}
++
++/* mods is the modifier state SDL attached to the key event about to be sent. SDL
++ * takes it from the display server's modifier state (xkey.state on X11, the
++ * wl_keyboard modifiers event on Wayland), which the compositor keeps right even
++ * when it swallowed the release that would have updated the per-key state: on
++ * XWayland, XQueryKeymap still reports such a key as held. */
++bool sdlInput::release_stale_modifiers(SDL_Keymod mods)
++{
 +	for (auto it = _keysDown.begin(); it != _keysDown.end();)
 +	{
 +		const auto [sdlcode, rdpcode] = *it;
-+		if (!is_modifier(sdlcode) || (sdl_x11_modifier_is_down(window, sdlcode) != 0))
++		const auto mask = modifier_mask(sdlcode);
++		if ((mask == SDL_KMOD_NONE) || ((mods & mask) != 0))
 +		{
 +			++it;
 +			continue;
@@ -115,6 +165,36 @@ index 4940527..1258ad0 100644
 +	return true;
 +}
 +
++/* After the window (re)gains focus the server may hold a modifier this client never
++ * saw go down (XWayland replays the compositor's held keys on enter) or whose release
++ * it sent while Windows was still logging on. On the first real key, release every
++ * modifier the key event's state does not include, tracked or not: a release for a
++ * key that is already up is harmless. */
++bool sdlInput::release_absent_modifiers(SDL_Keymod mods)
++{
++	static const SDL_Scancode modifiers[] = { SDL_SCANCODE_LCTRL,  SDL_SCANCODE_RCTRL,
++		                                      SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT,
++		                                      SDL_SCANCODE_LALT,   SDL_SCANCODE_RALT,
++		                                      SDL_SCANCODE_LGUI,   SDL_SCANCODE_RGUI };
++	std::string released;
++	for (const auto sdlcode : modifiers)
++	{
++		if ((mods & modifier_mask(sdlcode)) != 0)
++			continue;
++		const auto rdpcode = freerdp_keyboard_remap_key(_remapTable, scancode_to_rdp(sdlcode));
++		if (rdpcode == RDP_SCANCODE_UNKNOWN)
++			continue;
++		_keysDown.erase(sdlcode);
++		if (!freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, rdpcode))
++			return false;
++		released += " ";
++		released += sdl_scancode_name(sdlcode);
++	}
++	WLog_Print(_sdl->getWLog(), WLOG_INFO, "focus regained, released modifiers not held locally:%s",
++	           released.c_str());
++	return true;
++}
++
 +bool sdlInput::keyboard_release_all()
 +{
 +	auto keys = std::move(_keysDown);
@@ -122,7 +202,7 @@ index 4940527..1258ad0 100644
 +	bool rc = true;
 +	for (const auto& [sdlcode, rdpcode] : keys)
 +	{
-+		WLog_Print(_sdl->getWLog(), WLOG_DEBUG, "focus lost, releasing %s",
++		WLog_Print(_sdl->getWLog(), WLOG_INFO, "focus lost, releasing %s",
 +		           sdl_scancode_name(sdlcode));
 +		if (!freerdp_input_send_keyboard_event_ex(_sdl->context()->input, FALSE, FALSE, rdpcode))
 +			rc = false;
@@ -132,7 +212,7 @@ index 4940527..1258ad0 100644
  
  bool sdlInput::keyboard_grab(Uint32 windowID, bool enable)
 diff --git a/client/SDL/SDL3/sdl_input.hpp b/client/SDL/SDL3/sdl_input.hpp
-index d1fdadb..caee70c 100644
+index d1fdadb..556d9db 100644
 --- a/client/SDL/SDL3/sdl_input.hpp
 +++ b/client/SDL/SDL3/sdl_input.hpp
 @@ -50,6 +50,8 @@ class sdlInput
@@ -144,15 +224,16 @@ index d1fdadb..caee70c 100644
  	[[nodiscard]] bool mouse_focus(Uint32 windowID);
  	[[nodiscard]] bool mouse_grab(Uint32 windowID, bool enable);
  
-@@ -68,6 +70,7 @@ class sdlInput
+@@ -68,6 +70,8 @@ class sdlInput
  	[[nodiscard]] static bool extract(const std::string& token, uint32_t& key, uint32_t& value);
  
  	[[nodiscard]] UINT32 scancode_to_rdp(Uint32 scancode);
-+	[[nodiscard]] bool release_stale_modifiers(Uint32 windowID);
++	[[nodiscard]] bool release_stale_modifiers(SDL_Keymod mods);
++	[[nodiscard]] bool release_absent_modifiers(SDL_Keymod mods);
  
  	SdlContext* _sdl = nullptr;
  	Uint32 _lastWindowID = 0;
-@@ -81,4 +84,9 @@ class sdlInput
+@@ -81,4 +85,12 @@ class sdlInput
  	uint32_t _hotkeyDisconnect = 0;
  	uint32_t _hotkeyMinimize = 0;
  	FREERDP_REMAP_TABLE* _remapTable = nullptr;
@@ -161,94 +242,10 @@ index d1fdadb..caee70c 100644
 +	 * A modifier whose release went to another client (e.g. the desktop took Super for
 +	 * its overview) would otherwise stay held remotely, so Super then L locks Windows. */
 +	std::map<SDL_Scancode, UINT32> _keysDown;
++	/* Set when the window gains focus; the next real key first releases every
++	 * modifier the local state does not report as held. */
++	bool _syncModifiers = true;
  };
-diff --git a/client/SDL/SDL3/sdl_x11.cpp b/client/SDL/SDL3/sdl_x11.cpp
-index c3e6f76..e0443e0 100644
---- a/client/SDL/SDL3/sdl_x11.cpp
-+++ b/client/SDL/SDL3/sdl_x11.cpp
-@@ -29,6 +29,7 @@
- 
- #include <X11/Xatom.h>
- #include <X11/Xlib.h>
-+#include <X11/keysym.h>
- 
- bool sdl_x11_has_compositor()
- {
-@@ -194,6 +195,51 @@ bool sdl_x11_restack_windows(const std::vector<SDL_Window*>& topToBottom)
- 	return true;
- }
- 
-+int sdl_x11_modifier_is_down(SDL_Window* window, SDL_Scancode scancode)
-+{
-+	const auto [dpy, xwin] = sdl_x11_handles(window);
-+	if (!dpy)
-+		return -1;
-+
-+	KeySym sym = NoSymbol;
-+	switch (scancode)
-+	{
-+		case SDL_SCANCODE_LCTRL:
-+			sym = XK_Control_L;
-+			break;
-+		case SDL_SCANCODE_RCTRL:
-+			sym = XK_Control_R;
-+			break;
-+		case SDL_SCANCODE_LSHIFT:
-+			sym = XK_Shift_L;
-+			break;
-+		case SDL_SCANCODE_RSHIFT:
-+			sym = XK_Shift_R;
-+			break;
-+		case SDL_SCANCODE_LALT:
-+			sym = XK_Alt_L;
-+			break;
-+		case SDL_SCANCODE_RALT:
-+			sym = XK_Alt_R;
-+			break;
-+		case SDL_SCANCODE_LGUI:
-+			sym = XK_Super_L;
-+			break;
-+		case SDL_SCANCODE_RGUI:
-+			sym = XK_Super_R;
-+			break;
-+		default:
-+			return -1;
-+	}
-+	const KeyCode code = XKeysymToKeycode(dpy, sym);
-+	if (code == 0)
-+		return -1;
-+
-+	char keys[32] = {};
-+	XQueryKeymap(dpy, keys);
-+	return ((keys[code / 8] >> (code % 8)) & 1) ? 1 : 0;
-+}
-+
- #else /* !WITH_SDL_X11_NATIVE */
- 
- bool sdl_x11_has_compositor()
-@@ -229,4 +275,10 @@ bool sdl_x11_send_left_button_release(WINPR_ATTR_UNUSED SDL_Window* window)
- 	return false;
- }
- 
-+int sdl_x11_modifier_is_down(WINPR_ATTR_UNUSED SDL_Window* window,
-+                             WINPR_ATTR_UNUSED SDL_Scancode scancode)
-+{
-+	return -1;
-+}
-+
- #endif
-diff --git a/client/SDL/SDL3/sdl_x11.hpp b/client/SDL/SDL3/sdl_x11.hpp
-index 1a9defe..b937704 100644
---- a/client/SDL/SDL3/sdl_x11.hpp
-+++ b/client/SDL/SDL3/sdl_x11.hpp
-@@ -41,3 +41,7 @@ bool sdl_x11_set_bit_gravity(SDL_Window* window, int gravity);
- 
- /* Send synthetic ButtonRelease if WM grab consumed physical release. */
- bool sdl_x11_send_left_button_release(SDL_Window* window);
-+
-+/* Whether the X server reports a modifier key (Ctrl, Shift, Alt, Super) as held.
-+ * 1 = held, 0 = released, -1 = unknown (not X11, not a modifier, or no keycode). */
-+[[nodiscard]] int sdl_x11_modifier_is_down(SDL_Window* window, SDL_Scancode scancode);
 -- 
 2.53.0
 
